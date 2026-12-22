@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0a43"
+__version__ = "0.1.0a44"
 
 from taskq.errors import (
     InvalidFollowupError,
