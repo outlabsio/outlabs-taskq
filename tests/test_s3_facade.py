@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import AsyncIterator
+import contextlib
 from dataclasses import replace
 import json
+import socket
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -13,7 +16,8 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from fastapi import FastAPI, HTTPException
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
 
 from taskq.errors import TaskqCapabilityError
 from taskq.http import (
@@ -1376,19 +1380,82 @@ async def test_claim_delivered_in_time_is_not_released(monkeypatch: pytest.Monke
     assert not [c for c in transport.calls if c[0] == "release"]
 
 
-async def test_claim_released_when_client_disconnected(monkeypatch: pytest.MonkeyPatch) -> None:
-    from starlette.requests import Request
+@contextlib.asynccontextmanager
+async def _held_claim(
+    transport: FacadeTransport, *, host_middleware: bool
+) -> AsyncIterator[asyncio.StreamWriter]:
+    """A long poll held by a real uvicorn; closing the writer closes the client socket."""
+    app = _mounted(
+        create_taskq_app(
+            _resources(transport, ClaimWaitHub()),
+            authorizer=no_auth_for_tests(),
+            poll_interval=0.05,
+        )
+    )
+    if host_middleware:
 
-    async def gone(self: Request) -> bool:
-        return True
+        @app.middleware("http")
+        async def host_boundary(request: Request, call_next: Any) -> Any:
+            return await call_next(request)
 
-    monkeypatch.setattr(Request, "is_disconnected", gone)
-    transport = _ReleasingTransport(monkeypatch)
+    server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="error"))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        serving = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            async with asyncio.timeout(5):
+                while not server.started:
+                    await asyncio.sleep(0.01)
+                _, writer = await asyncio.open_connection(*sock.getsockname())
+                body = json.dumps({"worker_id": "worker-1", "wait_seconds": 20}).encode()
+                writer.write(
+                    b"POST /taskq/v1/queues/emails/claims HTTP/1.1\r\nHost: test\r\n"
+                    b"Taskq-Protocol-Version: 1\r\n"
+                    b"Content-Length: %d\r\n\r\n%b" % (len(body), body)
+                )
+                while not transport.calls:
+                    await asyncio.sleep(0.01)
+            yield writer
+            writer.close()
+        finally:
+            server.should_exit = True
+            await serving
+
+
+@pytest.mark.parametrize("host_middleware", [False, True])
+async def test_long_poll_of_closed_client_never_claims_a_later_job(host_middleware: bool) -> None:
+    transport = FacadeTransport()
+    async with _held_claim(transport, host_middleware=host_middleware) as writer:
+        writer.close()
+        await writer.wait_closed()
+        await asyncio.sleep(0.2)
+        transport.claims = [_claimed()]
+        await asyncio.sleep(0.3)  # several poll intervals
+        assert len(transport.claims) == 1
+
+
+@pytest.mark.parametrize("host_middleware", [False, True])
+async def test_claim_committed_while_client_disconnects_is_released(
+    monkeypatch: pytest.MonkeyPatch, host_middleware: bool
+) -> None:
+    client_closed = asyncio.Event()
+
+    class SlowClaim(_ReleasingTransport):
+        async def claim(self, queue: str, worker_id: str, **kwargs: Any) -> ClaimResult:
+            result = await super().claim(queue, worker_id, **kwargs)
+            await client_closed.wait()
+            return result
+
+    transport = SlowClaim(monkeypatch)
     claimed = _claimed()
     transport.claims = [claimed]
-    response = await _post_claim(transport, 0)
-    assert response.status_code == 503
-    assert _released(transport, claimed)
+    async with _held_claim(transport, host_middleware=host_middleware) as writer:
+        writer.close()
+        await writer.wait_closed()
+        await asyncio.sleep(0.1)
+        client_closed.set()
+        await asyncio.sleep(0.2)
+        assert _released(transport, claimed)
 
 
 async def test_late_claim_on_post_subscribe_recheck_is_released(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import base64
 import json
@@ -9,7 +10,8 @@ import logging
 import re
 import random
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -168,6 +170,29 @@ logger = logging.getLogger("taskq.http")
 # ponytail: assumes the default client timeout; make it a facade option if
 # consumers run longer read timeouts and want those late claims delivered.
 _CLAIM_DELIVERY_SECONDS = 28.0
+
+
+@asynccontextmanager
+async def _watch_disconnect(request: Request) -> AsyncIterator[asyncio.Event]:
+    """Yield an event that is set once the client is gone; read the body first.
+
+    ``Request.is_disconnected()`` cannot be used here: it reads inside an already
+    cancelled scope, and any ``BaseHTTPMiddleware`` in the stack (this app's own
+    protocol boundary, or one of the host's) then drops the disconnect message.
+    """
+    gone = asyncio.Event()
+
+    async def watch() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+        gone.set()
+
+    watcher = asyncio.create_task(watch(), name="taskq-claim-disconnect")
+    try:
+        yield gone
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -890,7 +915,7 @@ class _FacadeDispatcher:
 
     async def _claim(
         self,
-        request: Request,
+        gone: asyncio.Event,
         queue: str,
         body: ClaimWireRequest,
     ) -> tuple[str, ClaimWireData]:
@@ -910,6 +935,8 @@ class _FacadeDispatcher:
             claim_options["supported_policy_hashes"] = body.supported_policy_hashes
         deadline = started + body.wait_seconds
         while True:
+            if gone.is_set():
+                raise TaskqUnavailableError(details={"reason": "claim_client_disconnected"})
             generation = self.resources.claim_wait_hub.queue_generation(queue)
             result = await self.resources.runner.claim(
                 queue,
@@ -918,7 +945,7 @@ class _FacadeDispatcher:
             )
             outcome = self._claim_outcome(result)
             if outcome != "empty" or body.wait_seconds == 0:
-                await self._release_if_undeliverable(request, queue, body, result, started)
+                await self._release_if_undeliverable(gone, queue, body, result, started)
                 return outcome, ClaimWireData(
                     jobs=tuple(_wire_job(job) for job in result.jobs),
                     retry_after_seconds=result.retry_after_seconds,
@@ -938,13 +965,11 @@ class _FacadeDispatcher:
                 )
                 outcome = self._claim_outcome(result)
                 if outcome != "empty":
-                    await self._release_if_undeliverable(request, queue, body, result, started)
+                    await self._release_if_undeliverable(gone, queue, body, result, started)
                     return outcome, ClaimWireData(
                         jobs=tuple(_wire_job(job) for job in result.jobs),
                         retry_after_seconds=result.retry_after_seconds,
                     )
-                if await request.is_disconnected():
-                    raise TaskqUnavailableError(details={"reason": "claim_client_disconnected"})
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return "timeout", ClaimWireData(jobs=())
@@ -954,7 +979,7 @@ class _FacadeDispatcher:
 
     async def _release_if_undeliverable(
         self,
-        request: Request,
+        gone: asyncio.Event,
         queue: str,
         body: ClaimWireRequest,
         result: ClaimResult,
@@ -965,7 +990,7 @@ class _FacadeDispatcher:
         # Never cut into the wait the client asked for (wire allows up to 30 s).
         limit = max(_CLAIM_DELIVERY_SECONDS, body.wait_seconds + 3)
         late = time.monotonic() - started > limit
-        if not late and not await request.is_disconnected():
+        if not late and not gone.is_set():
             return
         for job in result.jobs:
             try:
@@ -1122,7 +1147,8 @@ class _FacadeDispatcher:
             return _command_response(request, spec, "ok", data)
         if name is HttpCommandName.CLAIM:
             assert queue is not None and isinstance(body, ClaimWireRequest)
-            outcome, data = await self._claim(request, queue, body)
+            async with _watch_disconnect(request) as gone:
+                outcome, data = await self._claim(gone, queue, body)
             return _command_response(request, spec, outcome, data)
         if name is HttpCommandName.HEARTBEAT:
             assert isinstance(body, HeartbeatWireRequest)
